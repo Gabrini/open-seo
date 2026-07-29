@@ -139,6 +139,39 @@ describe("gscClient", () => {
     expect(result?.indexStatusResult?.verdict).toBe("PASS");
   });
 
+  it("mints the access token once and reuses it across requests", async () => {
+    mocks.fetch.mockImplementation(async () => jsonResponse({ siteEntry: [] }));
+    const { createGscClient } = await import("./gscClient");
+    const client = createGscClient({ userId: "u1" });
+
+    await client.listSites();
+    await client.listSites();
+
+    expect(mocks.getAccessToken).toHaveBeenCalledTimes(1);
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes the token once and retries on a 401", async () => {
+    mocks.getAccessToken
+      .mockResolvedValueOnce({ accessToken: "stale" })
+      .mockResolvedValueOnce({ accessToken: "fresh" });
+    mocks.fetch
+      .mockResolvedValueOnce(jsonResponse({ error: "unauthorized" }, 401))
+      .mockResolvedValueOnce(jsonResponse({ siteEntry: [] }));
+    const { createGscClient } = await import("./gscClient");
+
+    const sites = await createGscClient({ userId: "u1" }).listSites();
+
+    expect(sites).toEqual([]);
+    expect(mocks.getAccessToken).toHaveBeenCalledTimes(2);
+    expect(mocks.fetch.mock.calls[0][1]?.headers).toMatchObject({
+      Authorization: "Bearer stale",
+    });
+    expect(mocks.fetch.mock.calls[1][1]?.headers).toMatchObject({
+      Authorization: "Bearer fresh",
+    });
+  });
+
   it("maps 403 to a no-access GscApiError", async () => {
     mocks.fetch.mockImplementation(async () =>
       jsonResponse({ error: "forbidden" }, 403),

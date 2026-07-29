@@ -104,7 +104,7 @@ export function createGscClient(opts: {
   userId: string;
   gscAccountId?: string;
 }) {
-  async function getToken(): Promise<string> {
+  async function mintToken(): Promise<string> {
     let result: { accessToken?: string } | undefined;
     try {
       // Headerless call: getAccessToken trusts body.userId when no request
@@ -132,20 +132,42 @@ export function createGscClient(opts: {
     return result.accessToken;
   }
 
+  // Mint once per client instance and reuse across requests. A batch of N URL
+  // inspections then performs a single token mint instead of N — minting per
+  // request was overrunning the Worker's subrequest/time budget and throwing
+  // an unhandled exception once N grew past a couple of URLs. Concurrent
+  // callers share one in-flight mint; a 401 forces a single refresh + retry.
+  let tokenPromise: Promise<string> | undefined;
+  function getToken(forceRefresh = false): Promise<string> {
+    if (forceRefresh || !tokenPromise) {
+      tokenPromise = mintToken().catch((error) => {
+        tokenPromise = undefined; // never cache a failed mint
+        throw error;
+      });
+    }
+    return tokenPromise;
+  }
+
   async function request<T>(
     url: string,
     init?: { method?: string; body?: unknown },
   ): Promise<T> {
-    const token = await getToken();
     const hasBody = init?.body !== undefined;
-    const response = await fetch(url, {
-      method: init?.method ?? "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(hasBody ? { "Content-Type": "application/json" } : {}),
-      },
-      body: hasBody ? JSON.stringify(init?.body) : undefined,
-    });
+    const send = (token: string) =>
+      fetch(url, {
+        method: init?.method ?? "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(hasBody ? { "Content-Type": "application/json" } : {}),
+        },
+        body: hasBody ? JSON.stringify(init?.body) : undefined,
+      });
+
+    let response = await send(await getToken());
+    if (response.status === 401) {
+      // Cached token went stale mid-batch — refresh once and retry.
+      response = await send(await getToken(true));
+    }
     if (!response.ok) {
       const body = await response.text().catch(() => "");
       throw new GscApiError(
