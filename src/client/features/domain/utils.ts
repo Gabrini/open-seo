@@ -4,7 +4,8 @@ import type {
   PageRow,
   SortOrder,
 } from "@/client/features/domain/types";
-import { isValidDomainHost } from "@/types/schemas/domain";
+import { fromUsd, type Money } from "@/client/lib/money";
+import { parseResearchTarget } from "@/shared/researchScope";
 
 export function toSortMode(value: string | null): DomainSortMode | undefined {
   if (
@@ -55,49 +56,15 @@ export function toPageSortMode(
   return "traffic";
 }
 
-export function normalizeDomainTarget(input: string): string | null {
-  const value = input.trim();
-  if (!value) return null;
-
-  const withProtocol = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(value)
-    ? value
-    : `https://${value}`;
-
-  try {
-    const parsed = new URL(withProtocol);
-    const hostname = parsed.hostname.toLowerCase();
-    if (!hostname || !hostname.includes(".")) return null;
-    if (!/^[a-z\d.-]+$/.test(hostname)) return null;
-    if (!isValidDomainHost(hostname)) return null;
-
-    const path = parsed.pathname === "/" ? "" : parsed.pathname;
-    return `${hostname}${path}`;
-  } catch {
-    return null;
-  }
-}
-
-export function formatNumber(value: number | null | undefined) {
-  if (value == null) return "-";
-  return new Intl.NumberFormat().format(value);
-}
-
-export function formatRounded(value: number | null | undefined) {
-  if (value == null) return "-";
-  return new Intl.NumberFormat().format(Math.round(value));
-}
-
-export function formatMetric(
-  value: number | null | undefined,
-  hasData: boolean | undefined,
-) {
-  if (!hasData) return "Not enough data";
-  return formatRounded(value);
+/** Normalized path of a domain input; `""` when it is a root or unparseable. */
+export function getResearchInputPath(input: string): string {
+  const parsed = parseResearchTarget(input);
+  return parsed.ok ? parsed.target.path : "";
 }
 
 type ExportTable = { headers: string[]; rows: (string | number | null)[][] };
 
-export function keywordsToTable(rows: KeywordRow[]): ExportTable {
+export function keywordsToTable(rows: KeywordRow[], money: Money): ExportTable {
   return {
     headers: ["Keyword", "Rank", "Volume", "Traffic", "CPC", "URL", "Score"],
     rows: rows.map((row) => [
@@ -105,7 +72,7 @@ export function keywordsToTable(rows: KeywordRow[]): ExportTable {
       row.position,
       row.searchVolume,
       row.traffic,
-      row.cpc,
+      row.cpc == null ? null : fromUsd(row.cpc, money),
       row.url ?? row.relativeUrl,
       row.keywordDifficulty,
     ]),

@@ -1,246 +1,169 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { instrumentMcpToolHandler } from "@/server/mcp/instrumentation";
-import { getBacklinksOverviewTool } from "@/server/mcp/tools/get-backlinks-overview";
-import { getBacklinksProfileTool } from "@/server/mcp/tools/get-backlinks-profile";
-import { getDomainKeywordSuggestionsTool } from "@/server/mcp/tools/get-domain-keyword-suggestions";
-import { getDomainOverviewTool } from "@/server/mcp/tools/get-domain-overview";
-import { getRankTrackerTool } from "@/server/mcp/tools/get-rank-tracker";
-import { getSerpResultsTool } from "@/server/mcp/tools/get-serp-results";
-import { listProjectsTool } from "@/server/mcp/tools/list-projects";
-import { listSavedKeywordsTool } from "@/server/mcp/tools/list-saved-keywords";
 import {
-  findSerpCompetitorsTool,
-  getGoogleBusinessQuestionsTool,
-  getKeywordMetricsTool,
-  getLocalSerpResultsTool,
-  getRankedKeywordsTool,
-  searchLocalBusinessesTool,
-} from "@/server/mcp/tools/dataforseo-research-tools";
-import { researchKeywordsTool } from "@/server/mcp/tools/research-keywords";
-import { saveKeywordsTool } from "@/server/mcp/tools/save-keywords";
+  McpServer,
+  type StandardSchemaWithJSON,
+} from "@modelcontextprotocol/server";
+import { z } from "zod";
+import { createMcpToolContext, type McpProps } from "@/server/mcp/context";
+import { objectSchema } from "@/server/mcp/output-schemas";
+import { memoizeJsonSchema } from "@/server/mcp/json-schema-memo";
 import {
-  getSearchConsolePerformanceTool,
-  inspectUrlsTool,
-} from "@/server/mcp/tools/search-console-tools";
+  instrumentMcpToolHandler,
+  instrumentMcpToolInput,
+} from "@/server/mcp/instrumentation";
+import { registerWidgetResource } from "@/server/mcp/widget-resource";
+import { rememberWidgetResult } from "@/server/mcp/widget-results";
+import { MCP_WIDGET_TOOLS } from "@/shared/mcp-contracts";
 import {
-  getAuditIssuesTool,
-  getAuditPagesTool,
-  getAuditStatusTool,
-  runSiteAuditTool,
-} from "@/server/mcp/tools/site-audit-tools";
-import { whoamiTool } from "@/server/mcp/tools/whoami";
+  showSearchConsolePerformanceTool,
+  showSerpResultsTool,
+} from "@/server/mcp/tools/widget-tools";
+import {
+  registerOpenSeoTools,
+  type OpenSeoToolDefinition,
+  type ToolArgs,
+  type ToolSchema,
+} from "@/server/mcp/catalog";
 
-// Each handler is wrapped with instrumentMcpToolHandler so failures reach
-// PostHog — the MCP route has no error middleware of its own. Tools are
-// registered one explicit call at a time (not via a loop/helper) so each one's
-// input/output schema types stay concrete, which the SDK's registerTool
-// generics require to type the handler callback.
-export function registerOpenSeoMcpTools(server: McpServer) {
-  server.registerTool(
-    whoamiTool.name,
-    whoamiTool.config,
-    instrumentMcpToolHandler(
-      whoamiTool.name,
-      whoamiTool.config.outputSchema,
-      whoamiTool.handler,
-    ),
+const widgetToolName = z.enum(MCP_WIDGET_TOOLS);
+
+type ToolSchemas = {
+  // Handed to the SDK, which converts them to JSON Schema for tools/list.
+  inputSchema: StandardSchemaWithJSON;
+  outputSchema: StandardSchemaWithJSON;
+  // The same output schema as zod, for the handler instrumentation.
+  outputZod: z.ZodType;
+};
+
+// Built once per isolate and shared by every per-request server (see
+// transport.ts) so the SDK's JSON Schema conversion is paid once per tool, not
+// once per request. The widget-source tools get a second entry for clients
+// without MCP Apps support, which see an output schema without resultId.
+const toolSchemaCache = new Map<string, ToolSchemas>();
+
+function toolSchemas(
+  tool: {
+    name: string;
+    config: { inputSchema: ToolSchema; outputSchema: ToolSchema };
+  },
+  omitResultId: boolean,
+): ToolSchemas {
+  const key = omitResultId ? `${tool.name}/no-result-id` : tool.name;
+  let schemas = toolSchemaCache.get(key);
+  if (!schemas) {
+    // Output objects must allow added fields, including nested objects. The
+    // tools/list contract test checks every registered tool for cached-client
+    // compatibility; input schemas keep their existing validation rules.
+    const schema = objectSchema(tool.config.outputSchema);
+    const outputZod =
+      omitResultId && schema instanceof z.ZodObject
+        ? schema.omit({ resultId: true })
+        : schema;
+    schemas = {
+      inputSchema: memoizeJsonSchema(objectSchema(tool.config.inputSchema)),
+      outputSchema: memoizeJsonSchema(outputZod),
+      outputZod,
+    };
+    toolSchemaCache.set(key, schemas);
+  }
+  return schemas;
+}
+
+function registerOpenSeoTool<
+  Input extends ToolSchema,
+  Output extends ToolSchema,
+>(
+  server: McpServer,
+  tool: OpenSeoToolDefinition<Input, Output>,
+  authProps: McpProps,
+  supportsApps: boolean,
+) {
+  const widgetSource = widgetToolName.safeParse(tool.name);
+  const schemas = toolSchemas(tool, !supportsApps && widgetSource.success);
+  const handler = instrumentMcpToolHandler(
+    tool.name,
+    schemas.outputZod,
+    tool.handler,
   );
+  // oxlint-disable-next-line openseo/no-raw-registration -- the SDK entry point for the instrumented handler above
   server.registerTool(
-    listProjectsTool.name,
-    listProjectsTool.config,
-    instrumentMcpToolHandler(
-      listProjectsTool.name,
-      listProjectsTool.config.outputSchema,
-      listProjectsTool.handler,
-    ),
+    tool.name,
+    {
+      ...tool.config,
+      // Wrapped per request, outside the isolate-wide cache: a rejection is
+      // reported against this request's caller.
+      inputSchema: instrumentMcpToolInput(
+        tool.name,
+        schemas.inputSchema,
+        authProps,
+      ),
+      outputSchema: schemas.outputSchema,
+    },
+    async (args, context) => {
+      const toolContext = createMcpToolContext(context, authProps);
+      const result = await handler(
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- args were validated against the tool's own inputSchema just above
+        args as ToolArgs<Input>,
+        toolContext,
+      );
+      if (!supportsApps || !widgetSource.success) return result;
+      return rememberWidgetResult(
+        widgetSource.data,
+        args,
+        result,
+        toolContext.auth,
+      );
+    },
   );
-  server.registerTool(
-    listSavedKeywordsTool.name,
-    listSavedKeywordsTool.config,
-    instrumentMcpToolHandler(
-      listSavedKeywordsTool.name,
-      listSavedKeywordsTool.config.outputSchema,
-      listSavedKeywordsTool.handler,
-    ),
+}
+
+export function createOpenSeoMcpServer(
+  authProps: McpProps,
+  supportsApps = false,
+) {
+  const server = new McpServer(
+    {
+      name: "OpenSEO MCP",
+      title: "OpenSEO",
+      version: "0.0.12",
+      description:
+        "SEO research tools for AI agents: keyword research and metrics, SERP and local SERP results, domain and backlink analysis, rank tracking, and Google Search Console performance.",
+      websiteUrl: "https://openseo.so",
+      icons: [
+        {
+          src: "https://openseo.so/android-chrome-512x512.png",
+          mimeType: "image/png",
+          sizes: ["512x512"],
+        },
+      ],
+    },
+    {
+      // The tool list is fixed per request and no list_changed notification
+      // is ever published, so don't advertise the capability — modern clients
+      // use it to decide whether to open a subscriptions/listen stream.
+      // Without the pre-declaration, registerTool defaults it to true.
+      capabilities: { tools: { listChanged: false } },
+      // Bounds schema validation work per tools/call (GHSA-46jr-4wx8-v453).
+      // The largest real input is a 2,000-keyword list, far under this.
+      maxToolInputElements: 20_000,
+      // ChatGPT's directory review keeps serving the last approved
+      // instructions until a change passes, and this is the approved text.
+      // Edit it only alongside a planned review.
+      instructions:
+        "OpenSEO research tools use credits. Proceed with normal focused research, but ask the user for confirmation before planned batches over 2,000 credits. OpenSEO cannot purchase credits or charge cards. Explain unsupported purchase requests without promoting subscriptions, upgrades or credit purchases, or directing users to checkout.",
+    },
   );
-  server.registerTool(
-    researchKeywordsTool.name,
-    researchKeywordsTool.config,
-    instrumentMcpToolHandler(
-      researchKeywordsTool.name,
-      researchKeywordsTool.config.outputSchema,
-      researchKeywordsTool.handler,
-    ),
-  );
-  server.registerTool(
-    saveKeywordsTool.name,
-    saveKeywordsTool.config,
-    instrumentMcpToolHandler(
-      saveKeywordsTool.name,
-      saveKeywordsTool.config.outputSchema,
-      saveKeywordsTool.handler,
-    ),
-  );
-  server.registerTool(
-    getDomainOverviewTool.name,
-    getDomainOverviewTool.config,
-    instrumentMcpToolHandler(
-      getDomainOverviewTool.name,
-      getDomainOverviewTool.config.outputSchema,
-      getDomainOverviewTool.handler,
-    ),
-  );
-  server.registerTool(
-    getDomainKeywordSuggestionsTool.name,
-    getDomainKeywordSuggestionsTool.config,
-    instrumentMcpToolHandler(
-      getDomainKeywordSuggestionsTool.name,
-      getDomainKeywordSuggestionsTool.config.outputSchema,
-      getDomainKeywordSuggestionsTool.handler,
-    ),
-  );
-  server.registerTool(
-    getBacklinksOverviewTool.name,
-    getBacklinksOverviewTool.config,
-    instrumentMcpToolHandler(
-      getBacklinksOverviewTool.name,
-      getBacklinksOverviewTool.config.outputSchema,
-      getBacklinksOverviewTool.handler,
-    ),
-  );
-  server.registerTool(
-    getBacklinksProfileTool.name,
-    getBacklinksProfileTool.config,
-    instrumentMcpToolHandler(
-      getBacklinksProfileTool.name,
-      getBacklinksProfileTool.config.outputSchema,
-      getBacklinksProfileTool.handler,
-    ),
-  );
-  server.registerTool(
-    getSerpResultsTool.name,
-    getSerpResultsTool.config,
-    instrumentMcpToolHandler(
-      getSerpResultsTool.name,
-      getSerpResultsTool.config.outputSchema,
-      getSerpResultsTool.handler,
-    ),
-  );
-  server.registerTool(
-    getRankTrackerTool.name,
-    getRankTrackerTool.config,
-    instrumentMcpToolHandler(
-      getRankTrackerTool.name,
-      getRankTrackerTool.config.outputSchema,
-      getRankTrackerTool.handler,
-    ),
-  );
-  server.registerTool(
-    getRankedKeywordsTool.name,
-    getRankedKeywordsTool.config,
-    instrumentMcpToolHandler(
-      getRankedKeywordsTool.name,
-      getRankedKeywordsTool.config.outputSchema,
-      getRankedKeywordsTool.handler,
-    ),
-  );
-  server.registerTool(
-    findSerpCompetitorsTool.name,
-    findSerpCompetitorsTool.config,
-    instrumentMcpToolHandler(
-      findSerpCompetitorsTool.name,
-      findSerpCompetitorsTool.config.outputSchema,
-      findSerpCompetitorsTool.handler,
-    ),
-  );
-  server.registerTool(
-    searchLocalBusinessesTool.name,
-    searchLocalBusinessesTool.config,
-    instrumentMcpToolHandler(
-      searchLocalBusinessesTool.name,
-      searchLocalBusinessesTool.config.outputSchema,
-      searchLocalBusinessesTool.handler,
-    ),
-  );
-  server.registerTool(
-    getLocalSerpResultsTool.name,
-    getLocalSerpResultsTool.config,
-    instrumentMcpToolHandler(
-      getLocalSerpResultsTool.name,
-      getLocalSerpResultsTool.config.outputSchema,
-      getLocalSerpResultsTool.handler,
-    ),
-  );
-  server.registerTool(
-    getGoogleBusinessQuestionsTool.name,
-    getGoogleBusinessQuestionsTool.config,
-    instrumentMcpToolHandler(
-      getGoogleBusinessQuestionsTool.name,
-      getGoogleBusinessQuestionsTool.config.outputSchema,
-      getGoogleBusinessQuestionsTool.handler,
-    ),
-  );
-  server.registerTool(
-    getKeywordMetricsTool.name,
-    getKeywordMetricsTool.config,
-    instrumentMcpToolHandler(
-      getKeywordMetricsTool.name,
-      getKeywordMetricsTool.config.outputSchema,
-      getKeywordMetricsTool.handler,
-    ),
-  );
-  server.registerTool(
-    getSearchConsolePerformanceTool.name,
-    getSearchConsolePerformanceTool.config,
-    instrumentMcpToolHandler(
-      getSearchConsolePerformanceTool.name,
-      getSearchConsolePerformanceTool.config.outputSchema,
-      getSearchConsolePerformanceTool.handler,
-    ),
-  );
-  server.registerTool(
-    inspectUrlsTool.name,
-    inspectUrlsTool.config,
-    instrumentMcpToolHandler(
-      inspectUrlsTool.name,
-      inspectUrlsTool.config.outputSchema,
-      inspectUrlsTool.handler,
-    ),
-  );
-  server.registerTool(
-    runSiteAuditTool.name,
-    runSiteAuditTool.config,
-    instrumentMcpToolHandler(
-      runSiteAuditTool.name,
-      runSiteAuditTool.config.outputSchema,
-      runSiteAuditTool.handler,
-    ),
-  );
-  server.registerTool(
-    getAuditStatusTool.name,
-    getAuditStatusTool.config,
-    instrumentMcpToolHandler(
-      getAuditStatusTool.name,
-      getAuditStatusTool.config.outputSchema,
-      getAuditStatusTool.handler,
-    ),
-  );
-  server.registerTool(
-    getAuditIssuesTool.name,
-    getAuditIssuesTool.config,
-    instrumentMcpToolHandler(
-      getAuditIssuesTool.name,
-      getAuditIssuesTool.config.outputSchema,
-      getAuditIssuesTool.handler,
-    ),
-  );
-  server.registerTool(
-    getAuditPagesTool.name,
-    getAuditPagesTool.config,
-    instrumentMcpToolHandler(
-      getAuditPagesTool.name,
-      getAuditPagesTool.config.outputSchema,
-      getAuditPagesTool.handler,
-    ),
-  );
+
+  const register = <Input extends ToolSchema, Output extends ToolSchema>(
+    tool: OpenSeoToolDefinition<Input, Output>,
+  ) => registerOpenSeoTool(server, tool, authProps, supportsApps);
+
+  if (supportsApps) {
+    registerWidgetResource(server);
+    register(showSerpResultsTool);
+    register(showSearchConsolePerformanceTool);
+  }
+
+  registerOpenSeoTools(register);
+
+  return server;
 }

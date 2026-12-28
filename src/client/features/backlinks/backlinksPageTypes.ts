@@ -28,6 +28,7 @@ export type ReferringDomainRow = BacklinksReferringDomainsData["rows"][number];
 export type TopPageRow = BacklinksTopPagesData["rows"][number];
 
 export type BacklinksSearchState = {
+  includeSpam?: boolean;
   target: string;
   scope: BacklinksTargetScope;
   tab: BacklinksTab;
@@ -49,6 +50,7 @@ export type BacklinksPageProps = {
   projectId: string;
   searchState: BacklinksSearchState;
   navigate: BacklinksNavigate;
+  settings?: React.ReactNode;
 };
 
 /** Page rows for all three tabs; tabs that haven't loaded yet are empty. */

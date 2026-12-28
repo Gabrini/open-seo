@@ -1,7 +1,10 @@
-import { useEffect, useMemo } from "react";
+import { paidSearchOptions } from "@/client/lib/paidSearchOptions";
 import { useQuery } from "@tanstack/react-query";
+import { keepSameTarget } from "./keepSameTarget";
+import { maxCpcInUsd, minCpcInUsd, type Money } from "@/client/lib/money";
+import { useMoney } from "@/client/lib/useMoney";
 import { getDomainKeywordsPage } from "@/serverFunctions/domain";
-import { debugDomain } from "@/client/features/domain/domainDebug";
+import type { ResearchScope } from "@/shared/researchScope";
 import type {
   DomainFilterValues,
   DomainSortMode,
@@ -11,7 +14,7 @@ import type {
 type DomainKeywordsQueryInput = {
   projectId: string;
   domain: string;
-  includeSubdomains: boolean;
+  scope: ResearchScope;
   locationCode: number | undefined;
   page: number;
   pageSize: number;
@@ -28,9 +31,16 @@ function toNumberOrUndefined(value: string): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+/** The filters as the server takes them: CPC bounds entered in the user's
+ *  currency go in US dollars, the currency DataForSEO compares CPC in. */
 function toFiltersPayload(
   filters: DomainFilterValues,
+  money: Money,
 ): Record<string, unknown> {
+  const cpcInUsd = (value: string, toUsd: typeof minCpcInUsd) => {
+    const amount = toNumberOrUndefined(value);
+    return amount == null ? undefined : toUsd(amount, money);
+  };
   return {
     include: filters.include || undefined,
     exclude: filters.exclude || undefined,
@@ -38,8 +48,8 @@ function toFiltersPayload(
     maxTraffic: toNumberOrUndefined(filters.maxTraffic),
     minVol: toNumberOrUndefined(filters.minVol),
     maxVol: toNumberOrUndefined(filters.maxVol),
-    minCpc: toNumberOrUndefined(filters.minCpc),
-    maxCpc: toNumberOrUndefined(filters.maxCpc),
+    minCpc: cpcInUsd(filters.minCpc, minCpcInUsd),
+    maxCpc: cpcInUsd(filters.maxCpc, maxCpcInUsd),
     minKd: toNumberOrUndefined(filters.minKd),
     maxKd: toNumberOrUndefined(filters.maxKd),
     minRank: toNumberOrUndefined(filters.minRank),
@@ -48,52 +58,29 @@ function toFiltersPayload(
 }
 
 export function useDomainKeywordsQuery(input: DomainKeywordsQueryInput) {
-  const filtersPayload = useMemo(
-    () => toFiltersPayload(input.appliedFilters),
-    [input.appliedFilters],
-  );
-  const queryKey = useMemo(
-    () => [
-      "domain-keywords",
-      input.projectId,
-      input.domain,
-      input.includeSubdomains,
-      input.locationCode,
-      input.page,
-      input.pageSize,
-      input.sortMode,
-      input.sortOrder,
-      filtersPayload,
-    ],
-    [
-      filtersPayload,
-      input.domain,
-      input.includeSubdomains,
-      input.locationCode,
-      input.page,
-      input.pageSize,
-      input.projectId,
-      input.sortMode,
-      input.sortOrder,
-    ],
-  );
-
-  useEffect(() => {
-    debugDomain("useDomainKeywordsQuery:key", {
-      queryKey,
-      enabled: input.enabled && Boolean(input.domain),
-    });
-  }, [input.domain, input.enabled, queryKey]);
-
-  const query = useQuery({
-    enabled: input.enabled && Boolean(input.domain),
+  const money = useMoney();
+  const filtersPayload = toFiltersPayload(input.appliedFilters, money);
+  const queryKey = [
+    "domain-keywords",
+    input.projectId,
+    input.domain,
+    input.scope,
+    input.locationCode,
+    input.page,
+    input.pageSize,
+    input.sortMode,
+    input.sortOrder,
+    filtersPayload,
+  ];
+  return useQuery({
+    ...paidSearchOptions(input.enabled && Boolean(input.domain)),
     queryKey,
     queryFn: () =>
       getDomainKeywordsPage({
         data: {
           projectId: input.projectId,
           domain: input.domain,
-          includeSubdomains: input.includeSubdomains,
+          scope: input.scope,
           locationCode: input.locationCode,
           page: input.page,
           pageSize: input.pageSize,
@@ -103,19 +90,7 @@ export function useDomainKeywordsQuery(input: DomainKeywordsQueryInput) {
         },
       }),
     staleTime: 60_000,
+    // A new page, sort or filter keeps the rows on screen until it arrives.
+    placeholderData: keepSameTarget(queryKey),
   });
-  useEffect(() => {
-    debugDomain("useDomainKeywordsQuery:state", {
-      status: query.status,
-      fetchStatus: query.fetchStatus,
-      isFetching: query.isFetching,
-      rows: query.data?.keywords.length ?? 0,
-    });
-  }, [
-    query.data?.keywords.length,
-    query.fetchStatus,
-    query.isFetching,
-    query.status,
-  ]);
-  return query;
 }

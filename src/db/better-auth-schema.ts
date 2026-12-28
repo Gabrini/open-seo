@@ -1,3 +1,5 @@
+import { Currency } from "@/shared/currency";
+import { DistanceUnit } from "@/shared/distance-unit";
 import { relations, sql } from "drizzle-orm";
 import {
   sqliteTable,
@@ -23,6 +25,30 @@ export const user = sqliteTable("user", {
     .$onUpdate(() => /* @__PURE__ */ new Date())
     .notNull(),
   analyticsOptedOut: integer("analytics_opted_out", { mode: "boolean" }),
+  termsAcceptedVersion: text("terms_accepted_version"),
+  termsAcceptedAt: integer("terms_accepted_at", { mode: "timestamp_ms" }),
+  productUpdatesOptIn: integer("product_updates_opt_in", { mode: "boolean" }),
+  productUpdatesChangedAt: integer("product_updates_changed_at", {
+    mode: "timestamp_ms",
+  }),
+  // The org this user last worked in; seeds session.activeOrganizationId at
+  // sign-in (validated against a live membership first). Not a FK: an org
+  // delete must not fail because a user's last-active pointer references it.
+  lastActiveOrganizationId: text("last_active_organization_id"),
+  // The project this user last opened in the app, in any of their
+  // organizations; the weekly report is about it. Access is re-checked on
+  // every read. Not a FK, like lastActiveOrganizationId.
+  lastProjectId: text("last_project_id"),
+  // Miles or km for Local SEO distances. Null until the user picks one in
+  // Settings; until then the visitor's country decides.
+  distanceUnit: text("distance_unit", {
+    enum: [DistanceUnit.Mi, DistanceUnit.Km],
+  }),
+  // Dollars, euros or pounds for CPC. Null until the user picks one in Settings;
+  // until then the visitor's country decides.
+  currency: text("currency", {
+    enum: [Currency.Usd, Currency.Eur, Currency.Gbp],
+  }),
 });
 
 export const session = sqliteTable(
@@ -44,7 +70,10 @@ export const session = sqliteTable(
       .references(() => user.id, { onDelete: "cascade" }),
     activeOrganizationId: text("active_organization_id"),
   },
-  (table) => [index("session_userId_idx").on(table.userId)],
+  (table) => [
+    index("session_userId_idx").on(table.userId),
+    index("session_updatedAt_userId_idx").on(table.updatedAt, table.userId),
+  ],
 );
 
 export const account = sqliteTable(
@@ -82,6 +111,11 @@ export const account = sqliteTable(
       table.accountId,
       table.providerId,
     ),
+    uniqueIndex("account_google_grant_owner_idx")
+      .on(table.userId, table.providerId, table.accountId)
+      .where(
+        sql`${table.providerId} in ('google-search-console', 'google-analytics')`,
+      ),
   ],
 );
 
@@ -137,6 +171,10 @@ export const member = sqliteTable(
   (table) => [
     index("member_organizationId_idx").on(table.organizationId),
     index("member_userId_idx").on(table.userId),
+    uniqueIndex("member_organizationId_userId_uidx").on(
+      table.organizationId,
+      table.userId,
+    ),
   ],
 );
 
@@ -161,6 +199,41 @@ export const invitation = sqliteTable(
   (table) => [
     index("invitation_organizationId_idx").on(table.organizationId),
     index("invitation_email_idx").on(table.email),
+  ],
+);
+
+export const apikey = sqliteTable(
+  "apikey",
+  {
+    id: text("id").primaryKey(),
+    configId: text("config_id").default("default").notNull(),
+    name: text("name"),
+    start: text("start"),
+    prefix: text("prefix"),
+    key: text("key").notNull(),
+    referenceId: text("reference_id").notNull(),
+    refillInterval: integer("refill_interval"),
+    refillAmount: integer("refill_amount"),
+    lastRefillAt: integer("last_refill_at", { mode: "timestamp_ms" }),
+    enabled: integer("enabled", { mode: "boolean" }).default(true),
+    rateLimitEnabled: integer("rate_limit_enabled", {
+      mode: "boolean",
+    }).default(true),
+    rateLimitTimeWindow: integer("rate_limit_time_window").default(60000),
+    rateLimitMax: integer("rate_limit_max").default(120),
+    requestCount: integer("request_count").default(0),
+    remaining: integer("remaining"),
+    lastRequest: integer("last_request", { mode: "timestamp_ms" }),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    permissions: text("permissions"),
+    metadata: text("metadata"),
+  },
+  (table) => [
+    index("apikey_configId_idx").on(table.configId),
+    index("apikey_referenceId_idx").on(table.referenceId),
+    index("apikey_key_idx").on(table.key),
   ],
 );
 

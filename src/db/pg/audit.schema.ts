@@ -2,11 +2,20 @@ import { sql } from "drizzle-orm";
 import {
   boolean,
   index,
+  uniqueIndex,
   integer,
   pgTable,
   real,
   text,
 } from "drizzle-orm/pg-core";
+import { PAGE_FETCH_CLASSES } from "@/shared/audit-fetch-class";
+import { AuditStatus } from "@/shared/audit-status";
+import {
+  AuditTrigger,
+  auditIntervals,
+  type AuditSkipReason,
+} from "@/shared/audit-schedule";
+import { AUDIT_CRAWL_SCOPES } from "@/shared/audit-scope";
 import { projects } from "./app.schema";
 
 // Timestamps are stored as *text* (same column shape as the SQLite schema); see
@@ -19,6 +28,36 @@ const timestampColumn = (name: string) => text(name);
 // Site Audit tables
 // ============================================================================
 
+export const auditSchedules = pgTable(
+  "audit_schedules",
+  {
+    projectId: text("project_id")
+      .primaryKey()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    scheduleInterval: text("schedule_interval", { enum: auditIntervals })
+      .notNull()
+      .default("manual"),
+    nextRunAt: text("next_run_at"),
+    startUrl: text("start_url").notNull(),
+    scope: text("scope", { enum: AUDIT_CRAWL_SCOPES }).notNull(),
+    maxPages: integer("max_pages").notNull().default(50),
+    excludePaths: text("exclude_paths").notNull().default("[]"),
+    renderJavaScript: boolean("render_java_script").notNull().default(false),
+    lighthouseStrategy: text("lighthouse_strategy", { enum: ["none", "auto"] })
+      .notNull()
+      .default("none"),
+    lastScheduledRunAt: text("last_scheduled_run_at"),
+    lastSkipReason: text("last_skip_reason").$type<AuditSkipReason>(),
+    retryAfter: text("retry_after"),
+    revision: integer("revision").notNull().default(1),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("audit_schedules_due_idx").on(table.nextRunAt, table.projectId),
+  ],
+);
+
 // One row per audit run
 export const audits = pgTable(
   "audits",
@@ -27,13 +66,23 @@ export const audits = pgTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
+    trigger: text("trigger")
+      .$type<AuditTrigger>()
+      .notNull()
+      .default(AuditTrigger.Manual),
+    scheduledFor: text("scheduled_for"),
     startedByUserId: text("started_by_user_id").notNull(),
     startUrl: text("start_url").notNull(),
     status: text("status", {
-      enum: ["running", "completed", "failed"],
+      enum: [
+        AuditStatus.Running,
+        AuditStatus.Completed,
+        AuditStatus.Refused,
+        AuditStatus.Failed,
+      ],
     })
       .notNull()
-      .default("running"),
+      .default(AuditStatus.Running),
     workflowInstanceId: text("workflow_instance_id"),
     // JSON config: { maxPages, lighthouseStrategy }
     config: text("config").notNull().default("{}"),
@@ -44,12 +93,31 @@ export const audits = pgTable(
     lighthouseCompleted: integer("lighthouse_completed").notNull().default(0),
     lighthouseFailed: integer("lighthouse_failed").notNull().default(0),
     currentPhase: text("current_phase").default("discovery"),
+    // Failure diagnostics; null unless status = "failed". errorCode is a
+    // closed vocabulary (see classifyAuditError) so failures are aggregable;
+    // errorDetail is the raw message, truncated. failedPhase records which
+    // currentPhase the audit was in when it died.
+    errorCode: text("error_code"),
+    errorDetail: text("error_detail"),
+    failedPhase: text("failed_phase"),
     startedAt: timestampColumn("started_at").notNull().default(isoNow),
     completedAt: timestampColumn("completed_at"),
   },
   (table) => [
+    uniqueIndex("audits_scheduled_slot_idx")
+      .on(table.projectId, table.scheduledFor)
+      .where(sql`${table.scheduledFor} is not null`),
+    uniqueIndex("audits_running_scheduled_idx")
+      .on(table.projectId)
+      .where(
+        sql`${table.trigger} = 'scheduled' and ${table.status} = 'running'`,
+      ),
     index("audits_project_id_idx").on(table.projectId),
     index("audits_started_by_user_id_idx").on(table.startedByUserId),
+    index("audits_status_started_idx")
+      .on(table.status, table.startedAt)
+      .concurrently(),
+    index("audits_completed_idx").on(table.completedAt).concurrently(),
   ],
 );
 
@@ -80,20 +148,16 @@ export const auditPages = pgTable(
     h4Count: integer("h4_count").notNull().default(0),
     h5Count: integer("h5_count").notNull().default(0),
     h6Count: integer("h6_count").notNull().default(0),
-    headingOrderJson: text("heading_order_json"),
     // Content
     wordCount: integer("word_count").notNull().default(0),
     // Images
     imagesTotal: integer("images_total").notNull().default(0),
     imagesMissingAlt: integer("images_missing_alt").notNull().default(0),
-    imagesJson: text("images_json"),
     // Links
     internalLinkCount: integer("internal_link_count").notNull().default(0),
     externalLinkCount: integer("external_link_count").notNull().default(0),
     // Structured data
     hasStructuredData: boolean("has_structured_data").notNull().default(false),
-    // Hreflang
-    hreflangTagsJson: text("hreflang_tags_json"),
     // Indexability
     isIndexable: boolean("is_indexable").notNull().default(true),
     // Indexability/canonical signals from response headers
@@ -105,8 +169,7 @@ export const auditPages = pgTable(
     inSitemap: boolean("in_sitemap").notNull().default(false),
     // SHA-256 of the visible body text, for duplicate-content grouping
     contentHash: text("content_hash"),
-    // How the fetch resolved: ok | blocked (WAF/bot challenge) | error
-    fetchClass: text("fetch_class", { enum: ["ok", "blocked", "error"] })
+    fetchClass: text("fetch_class", { enum: PAGE_FETCH_CLASSES })
       .notNull()
       .default("ok"),
     // Performance
@@ -115,32 +178,8 @@ export const auditPages = pgTable(
   (table) => [index("audit_pages_audit_url_idx").on(table.auditId, table.url)],
 );
 
-// One row per unique (source page, target URL) link edge. Currently only
-// internal edges are stored (see AuditRepository); isInternal stays so
-// external-link checks can start writing rows without a migration.
-export const auditLinks = pgTable(
-  "audit_links",
-  {
-    id: text("id").primaryKey(),
-    auditId: text("audit_id")
-      .notNull()
-      .references(() => audits.id, { onDelete: "cascade" }),
-    sourcePageId: text("source_page_id")
-      .notNull()
-      .references(() => auditPages.id, { onDelete: "cascade" }),
-    sourceUrl: text("source_url").notNull(),
-    targetUrl: text("target_url").notNull(),
-    anchor: text("anchor"),
-    isInternal: boolean("is_internal").notNull().default(true),
-    isNofollow: boolean("is_nofollow").notNull().default(false),
-  },
-  (table) => [
-    index("audit_links_audit_target_idx").on(table.auditId, table.targetUrl),
-    // Cascade path from audit_pages deletes; without this every page delete
-    // seq-scans the (large) links table.
-    index("audit_links_source_page_id_idx").on(table.sourcePageId),
-  ],
-);
+// Link edges live in the per-audit AuditScratchpad Durable Object for the
+// duration of the crawl; they are never persisted to the app DB.
 
 // One row per (issue type, affected page)
 export const auditIssues = pgTable(

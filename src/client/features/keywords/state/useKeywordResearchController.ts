@@ -1,13 +1,22 @@
-import { useCallback, useEffect, useRef, type FormEvent } from "react";
+import { useFirstResult } from "@/client/hooks/useFirstResult";
+import { hasKeywordWildcard } from "@/shared/keyword-wildcard";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   useKeywordControlsForm,
   type KeywordControlsValues,
 } from "@/client/features/keywords/hooks/useKeywordControlsForm";
 import { useKeywordFiltering } from "@/client/features/keywords/hooks/useKeywordFiltering";
+import { usePreferredKeywordGrouping } from "@/client/features/keywords/hooks/usePreferredKeywordGrouping";
 import { useLocalKeywordFilters } from "@/client/features/keywords/hooks/useLocalKeywordFilters";
 import { useKeywordResearchData } from "@/client/features/keywords/hooks/useKeywordResearchData";
-import { useKeywordSelection } from "@/client/features/keywords/hooks/useKeywordSelection";
 import { useKeywordSerpAnalysis } from "@/client/features/keywords/hooks/useKeywordSerpAnalysis";
+import { useMoney } from "@/client/lib/useMoney";
 import { captureClientEvent } from "@/client/lib/posthog";
 import { useSearchHistory } from "@/client/hooks/useSearchHistory";
 import {
@@ -17,7 +26,6 @@ import {
 import type { KeywordResearchRow } from "@/types/keywords";
 import type { SortDir, SortField } from "@/client/features/keywords/components";
 import {
-  buildKeywordSearchKey,
   getNextSortParams,
   useSaveAndExportActions,
 } from "./keywordControllerActions";
@@ -28,67 +36,56 @@ import {
 } from "./keywordControllerInternals";
 import { useKeywordOverviewState } from "./useKeywordOverviewState";
 
-type OpenKeywordTabInput = {
-  keyword: string;
-  locationCode: number | undefined;
-  resultLimit: ResultLimit;
-  mode: KeywordMode;
-  clickstream: boolean;
-};
-
 export type KeywordResearchControllerInput = {
   projectId: string;
   keywordInput: string;
   locationCode: number | undefined;
   displayedLocationCode: number;
+  /** City, county, or region for local volume; undefined for national. */
+  locationName: string | undefined;
   setPreferredLocationCode: (locationCode: number) => void;
   resultLimit: ResultLimit;
   keywordMode: KeywordMode;
   clickstream: boolean;
+  /** Grouping of the displayed search. The toggle only applies to new searches. */
+  groupKeywords: boolean;
   sortField: SortField;
   sortDir: SortDir;
-  getOpenKeywordTabs?: () => readonly OpenKeywordTabInput[];
-  keywordTabsLimit?: number;
   /**
    * Called when the user submits the search form. Lets the caller decide
    * whether the submission opens tabs or just rewrites the URL — the
    * controller stays agnostic.
    */
-  onFormSubmit: (value: KeywordControlsValues) => void;
+  onFormSubmit: (value: KeywordSubmitValues) => void;
+};
+
+export type KeywordSubmitValues = KeywordControlsValues & {
+  groupKeywords: boolean;
 };
 
 export function useKeywordResearchController(
   input: KeywordResearchControllerInput,
 ) {
-  const { displayedLocationCode, locationCode, setPreferredLocationCode } =
-    input;
+  const {
+    displayedLocationCode,
+    groupKeywords,
+    locationCode,
+    setPreferredLocationCode,
+  } = input;
+  const {
+    groupKeywords: preferredGroupKeywords,
+    setGroupKeywords: setPreferredGroupKeywords,
+  } = usePreferredKeywordGrouping(input.projectId);
   const {
     filtersForm,
     values: filterValues,
     resetFilters,
-  } = useLocalKeywordFilters();
+  } = useLocalKeywordFilters(input.projectId);
+  const money = useMoney();
   const uiState = useKeywordUiState(
     Object.values(filterValues).some((v) => v.trim() !== ""),
   );
-  const {
-    selectedRows,
-    setSelectedRows,
-    clearSelection,
-    toggleRowSelection,
-    toggleAllRows,
-  } = useKeywordSelection();
-  const {
-    setSerpKeyword,
-    serpPage,
-    setSerpPage,
-    SERP_PAGE_SIZE,
-    serpQuery,
-    serpResults,
-    activeSerpKeyword,
-    serpLoading,
-    serpError,
-  } = useKeywordSerpAnalysis(input.projectId, locationCode);
-
+  const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const {
     history,
     isLoaded: historyLoaded,
@@ -100,13 +97,14 @@ export function useKeywordResearchController(
     rows,
     hasSearched,
     lastSearchError,
-    lastResultSource,
-    lastUsedFallback,
     lastSearchKeyword,
     lastSearchLocationCode,
     researchError,
     researchMutationError,
     researchQuery,
+    searchKey,
+    rankingMarket,
+    previewRows,
     searchedKeyword,
     isLoading,
     retryResearch,
@@ -116,78 +114,77 @@ export function useKeywordResearchController(
       keywordInput: input.keywordInput,
       locationCode,
       displayedLocationCode,
+      locationName: input.locationName,
       resultLimit: input.resultLimit,
       mode: input.keywordMode,
       clickstream: input.clickstream,
+      groupKeywords,
     },
     addSearch,
   );
+  const firstResultRef = useFirstResult("keywords", searchKey);
   const setSearchParams = useKeywordSearchParams();
   const saveMutation = useKeywordSaveMutation(input.projectId);
 
-  const activeSearchKey = input.keywordInput.trim()
-    ? buildKeywordSearchKey({
-        keyword: input.keywordInput,
-        locationCode,
-        resultLimit: input.resultLimit,
-        mode: input.keywordMode,
-        clickstream: input.clickstream,
-      })
-    : null;
+  // Start the billed shallow crawl as soon as we have a real match. An
+  // empty or rejected search buys nothing. A wildcard needs its final top
+  // match, which may differ from either source's first suggestion.
+  const firstMatch = rows[0] ?? previewRows?.[0];
+  const initialKeyword = hasKeywordWildcard(searchedKeyword)
+    ? (rows[0]?.keyword ?? null)
+    : firstMatch
+      ? searchedKeyword
+      : null;
+  const {
+    setSerpKeyword,
+    serpPage,
+    setSerpPage,
+    SERP_PAGE_SIZE,
+    serpResults,
+    activeSerpKeyword,
+    serpLoading,
+    serpLoadingMore,
+    canLoadMoreSerp,
+    deepFetchFailed,
+    retrySerp,
+    serpError,
+    serpOutOfCredits,
+    serpRetrying,
+  } = useKeywordSerpAnalysis({
+    projectId: input.projectId,
+    locationCode,
+    locationName: input.locationName,
+    searchKey,
+    rankingMarket,
+    initialKeyword,
+  });
 
-  const previousSearchKeyRef = useRef<string | null>(null);
-  const handledSerpSearchKeyRef = useRef<string | null>(null);
-
-  const clearActiveKeywordResult = useCallback(() => {
-    clearSelection();
-    uiState.setSelectedKeyword(null);
-    setSerpKeyword(null);
-    setSerpPage(0);
-  }, [clearSelection, setSerpKeyword, setSerpPage, uiState]);
+  const previousSearchKeyRef = useRef(searchKey);
+  const { setSelectedKeyword } = uiState;
+  useEffect(() => {
+    if (previousSearchKeyRef.current === searchKey) return;
+    previousSearchKeyRef.current = searchKey;
+    setSelectedRows(new Set());
+    setSelectedKeyword(null);
+  }, [searchKey, setSelectedKeyword]);
 
   const onFormSubmit = input.onFormSubmit;
   const controlsForm = useKeywordControlsForm(
     {
       ...input,
       locationCode: displayedLocationCode,
-      getOpenKeywordTabs: input.getOpenKeywordTabs,
-      keywordTabsLimit: input.keywordTabsLimit,
     },
     (value) => {
       setPreferredLocationCode(value.locationCode);
-      onFormSubmit(value);
+      onFormSubmit({ ...value, groupKeywords: preferredGroupKeywords });
     },
   );
 
-  // The URL is the source of truth for paid keyword research queries. This
-  // effect only resets UI state around a new query key; TanStack Query owns the
-  // actual fetch, cache, dedupe, and error lifecycle.
-  useEffect(() => {
-    if (activeSearchKey === previousSearchKeyRef.current) return;
-    previousSearchKeyRef.current = activeSearchKey;
-    handledSerpSearchKeyRef.current = null;
-
-    clearActiveKeywordResult();
-  }, [activeSearchKey, clearActiveKeywordResult]);
-
-  useEffect(() => {
-    if (!activeSearchKey || !researchQuery.isSuccess) return;
-    if (handledSerpSearchKeyRef.current === activeSearchKey) return;
-
-    handledSerpSearchKeyRef.current = activeSearchKey;
-    setSerpKeyword(rows.length > 0 ? searchedKeyword : null);
-    setSerpPage(0);
-  }, [
-    activeSearchKey,
-    researchQuery.isSuccess,
-    rows.length,
-    searchedKeyword,
-    setSerpKeyword,
-    setSerpPage,
-  ]);
-
   const { filteredRows, activeFilterCount } = useKeywordFiltering({
+    groupKeywords,
     rows,
+    money,
+    searchedKeyword,
     filters: filterValues,
     sortField: input.sortField,
     sortDir: input.sortDir,
@@ -223,34 +220,37 @@ export function useKeywordResearchController(
     [input.sortDir, input.sortField, setSearchParams],
   );
 
-  const { handleSaveKeywords, confirmSave, exportCsv, sheetsExportRows } =
-    useSaveAndExportActions({
-      selectedRows,
-      rows,
-      filteredRows,
-      input,
-      saveKeywordsMutate: saveMutation.mutate,
-      setShowSaveDialog: uiState.setShowSaveDialog,
-    });
-
-  const handleToggleAllRows = () => {
-    toggleAllRows(filteredRows.map((row) => row.keyword));
-  };
+  const {
+    handleSaveKeywords,
+    confirmSave,
+    selectedKeywordRows,
+    exportAll,
+    exportSelection,
+  } = useSaveAndExportActions({
+    selectedRows,
+    filteredRows,
+    input,
+    saveKeywordsMutate: saveMutation.mutate,
+    setShowSaveDialog: uiState.setShowSaveDialog,
+  });
 
   const handleRowClick = (row: KeywordResearchRow) => {
     captureClientEvent("keyword_research:serp_open");
     uiState.setSelectedKeyword(row);
     setSerpKeyword(row.keyword);
-    setSerpPage(0);
   };
 
   return {
+    firstResultRef,
+    previewRows,
+    preferredGroupKeywords,
+    setPreferredGroupKeywords,
     activeFilterCount,
     activeSerpKeyword,
     confirmSave,
     controlsForm,
-    exportCsv,
-    sheetsExportRows,
+    exportAll,
+    exportSelection,
     filteredRows,
     filtersForm,
     handleRowClick,
@@ -260,25 +260,33 @@ export function useKeywordResearchController(
     history,
     historyLoaded,
     isLoading,
-    lastResultSource,
-    lastSearchError,
     lastSearchKeyword,
     lastSearchLocationCode,
-    lastUsedFallback,
+    locationName: input.locationName,
     mobileTab: uiState.mobileTab,
     overviewKeyword,
     removeHistoryItem,
     researchError,
     researchMutationError,
+    // `isLoading` stays false while a failed query refetches.
+    researchRetrying: researchQuery.isFetching,
+    partialResults: researchQuery.data?.partial,
     retrySearch,
     resetFilters,
+    retrySerp,
     rows,
+    savePending: saveMutation.isPending,
     searchedKeyword,
     selectedRows,
+    selectedKeywordRows,
+    canLoadMoreSerp,
+    deepFetchFailed,
     serpError,
+    serpOutOfCredits,
+    serpRetrying,
     serpLoading,
+    serpLoadingMore,
     serpPage,
-    serpQuery,
     serpResults,
     setMobileTab: uiState.setMobileTab,
     setSelectedRows,
@@ -290,8 +298,6 @@ export function useKeywordResearchController(
     showSaveDialog: uiState.showSaveDialog,
     sortDir: input.sortDir,
     sortField: input.sortField,
-    toggleAllRows: handleToggleAllRows,
-    toggleRowSelection,
     toggleSort,
     SERP_PAGE_SIZE,
   };
